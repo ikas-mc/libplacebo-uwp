@@ -37,8 +37,6 @@ enum pl_motion_direction {
 // flow vectors themselves.
 enum pl_motion_feature {
     PL_MOTION_GLOBAL    = 1 << 0,   // pl_motion_get_global()
-    PL_MOTION_QUALITY   = 1 << 1,   // pl_motion_get_quality()
-    PL_MOTION_OCCLUSION = 1 << 2,   // pl_motion_get_occlusion()
 };
 
 // Tunable parameters. Kept separate from the per-call inputs so that callers
@@ -68,6 +66,14 @@ struct pl_motion_estimate_params {
     // level to detect large motion. If `pyramid_levels` == 1, we use `search_radius_fine` on the only image pyramid level.
     int search_radius_coarse;
     int search_radius_fine;
+
+    // If nonzero, vectors whose visibility is below this threshold are blended
+    // with those of more visible content around them. Valid range is [0,1].
+    float inpaint_threshold;
+
+    // If set below 1.0, estimate motion at a reduced scale. Useful as a
+    // speed vs quality trade-off. Must be in the range [0.5, 1.0].
+    float scale;
 };
 
 #define PL_MOTION_ESTIMATE_DEFAULTS                                            \
@@ -75,7 +81,9 @@ struct pl_motion_estimate_params {
     .block_size_fine        = 1,                                               \
     .pyramid_levels         = 0,                                               \
     .search_radius_coarse   = 4,                                               \
-    .search_radius_fine     = 1,
+    .search_radius_fine     = 1,                                               \
+    .inpaint_threshold      = 0.35,                                            \
+    .scale                  = 1.0,
 
 #define pl_motion_estimate_params(...)                                         \
     (&(struct pl_motion_estimate_params) {                                     \
@@ -84,17 +92,17 @@ struct pl_motion_estimate_params {
 PL_API extern const struct pl_motion_estimate_params
     pl_motion_estimate_default_params;
 
-// Returns the number of blocks `pl_motion_estimate` searches at full
-// resolution, for frames of dimensions `w` x `h`. Purely informative.
-PL_API int pl_motion_num_blocks(int w, int h,
-                                const struct pl_motion_estimate_params *params);
-
 // One frame of the pair to estimate motion between.
 struct pl_motion_estimate_frame {
     pl_tex tex;   // must be sampleable
     uint64_t sig; // must uniquely identify this frame
     struct pl_color_repr repr;
     struct pl_color_space color;
+
+    // If nonzero, the upscaling factor that was applied to `tex`, relative
+    // to the original source frame. The motion estimation resolution is
+    // automatically lowered to account for the difference.
+    float src_scale;
 };
 
 // Per-call inputs to pl_motion_estimate()
@@ -141,42 +149,30 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 // texture is owned by the state object and must not be modified by the caller,
 // nor used after another `pl_motion_estimate` or `pl_motion_reset` call.
 //
-// This returns a float-valued texture such that `vec2(mv.x, mv.y)` is the
-// displacement in pixels from the earlier frame to the later frame. (Or
-// from the later frame to the earlier frame, for PL_MOTION_BACKWARD)
+// This is a four component float texture, with the following layout:
 //
-// In other words, if the field holds `d` at position `p`, then the content
-// at source frame location `p` corresponds to `p + d` in the target frame.
+//   .xy  The displacement `vec2(mv.x, mv.y)` in pixels from the earlier frame
+//        to the later frame (or from the later frame to the earlier frame, for
+//        PL_MOTION_BACKWARD). In other words, if the field holds `d` at
+//        position `p`, the content at source frame location `p` corresponds
+//        to `p + d` in the target frame.
 //
-// This texture may have a size that differs from the inputs themselves.
-// However, the granularity is guaranteed to lie somewhere in the range
-// [block_size_fine, block_size_coarse]. `tex->params` provides the exact
-// dimensions and format.
+//   .z   The quality of the vector, from 1.0 for high quality to 0.0 for low
+//        quality vectors. Occluded vectors also have a lowered quality.
+//
+//   .w   How likely the source content of the vector is to be visible in the
+//        target frame, from 1.0 for visible to 0.0 for occluded content.
+//
+// Warning: The scale of the flow field may not match the scale of the input
+// frames, and should be multiplied by the factors from pl_motion_scale().
+//
+// This texture may, in general, also have a size that differs from the
+// effective flow resolution. However, the effective granularity is guaranteed
+// to lie somewhere in the range [block_size_fine, block_size_coarse].
+//
+// `tex->params` provides the exact dimensions and format.
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
-
-// Returns the quality of the flow field of a single direction, or NULL. The
-// returned texture is owned by the state object.
-//
-// This is a single component UNORM texture in the range [0, 1], with a value
-// of 1.0 corresponding to high quality and 0.0 meaning low quality vectors.
-// With PL_MOTION_OCCLUSION, occluded vectors have a lowered quality.
-//
-// See pl_motion_get_flow(), PL_MOTION_QUALITY.
-PL_API pl_tex pl_motion_get_quality(pl_shader_obj state,
-                                    enum pl_motion_direction dir);
-
-// Returns the occlusion estimate of a single direction, or NULL. The
-// returned texture is owned by the state object, and has the same dimensions
-// as the flow field.
-//
-// This is a single component UNORM texture estimating how likely the source
-// content of each vector is to be occluded in the target frame, from 0.0 for
-// visible to 1.0 for occluded content.
-//
-// See pl_motion_get_flow(), PL_MOTION_OCCLUSION. Requires PL_MOTION_BOTH.
-PL_API pl_tex pl_motion_get_occlusion(pl_shader_obj state,
-                                      enum pl_motion_direction dir);
 
 // Returns the buffer holding the global motion vector, or NULL. The returned
 // buffer is owned by the state object.
@@ -188,9 +184,17 @@ PL_API pl_tex pl_motion_get_occlusion(pl_shader_obj state,
 //         float global_confidence; // offset 8
 //     };
 //
-// See pl_motion_get_flow(), PL_MOTION_GLOBAL.
+// See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
 PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
                                        enum pl_motion_direction dir);
+
+// Returns the scaling factors to adapt the flow field (as returned by
+// `pl_motion_get_flow` and `pl_motion_get_global{,_buf}`) to an arbitrary
+// frame of size `w x h`.
+//
+// Returns false if no motion has been estimated.
+PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
+                            float *scale_x, float *scale_y);
 
 // Helper to read and access the last global motion buffer from the GPU.
 // Returns false if no global motion is available.
@@ -215,11 +219,12 @@ enum pl_frame_interp_algo {
     // flow quality as saturation.
     PL_FRAME_INTERP_VISUALIZE,
 
-    // Visualize the flow quality field as a grayscale image.
+    // Visualize the flow quality of the forward and backward fields, in
+    // magenta and cyan respectively.
     PL_FRAME_INTERP_QUALITY,
 
-    // Visualize the forward occlusion map as a grayscale image, with occluded
-    // content in white.
+    // Visualize the occlusion maps of the forward and backward fields, in
+    // magenta and cyan respectively.
     PL_FRAME_INTERP_OCCLUSION,
 
     PL_FRAME_INTERP_ALGO_COUNT,

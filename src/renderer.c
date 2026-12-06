@@ -34,6 +34,7 @@ struct cached_frame {
     struct pl_color_repr repr;
     struct pl_icc_profile profile;
     pl_rect2df crop;
+    float src_scale; // effective upscaling ratio relative to the input
     pl_tex tex;
     int comps;
     bool evict; // for garbage collection
@@ -413,6 +414,11 @@ struct pass_state {
     struct {
         bool target, image, prev, next, enhancement_layer;
     } acquired;
+
+    // Frames that had their `acquire_overlays` called
+    struct {
+        bool target, image;
+    } overlays_acquired;
 };
 
 static void find_fbo_format(struct pass_state *pass)
@@ -1088,6 +1094,9 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
         }
     }
 }
+
+static void acquire_overlays(struct pass_state *pass, struct pl_frame *frame,
+                             bool *acquired);
 
 static pl_tex get_hook_tex(void *priv, int width, int height)
 {
@@ -2861,8 +2870,8 @@ static void translate_srgb_color(float out_color[3], const float in_color[3],
 static bool pass_output_target(struct pass_state *pass)
 {
     const struct pl_render_params *params = pass->params;
-    const struct pl_frame *image = &pass->image;
-    const struct pl_frame *target = &pass->target;
+    struct pl_frame *image = &pass->image;
+    struct pl_frame *target = &pass->target;
     const struct pl_plane *ref = &target->planes[pass->dst_ref];
     pl_renderer rr = pass->rr;
 
@@ -3243,12 +3252,14 @@ static bool pass_output_target(struct pass_state *pass)
             return false;
 
         if (pass->info.stage != PL_RENDER_STAGE_BLEND) {
+            acquire_overlays(pass, image, &pass->overlays_acquired.image);
             draw_overlays(pass, plane->texture, plane->components,
                           plane->component_mapping, image->overlays,
                           image->num_overlays, target->color, target->repr,
                           &tscale);
         }
 
+        acquire_overlays(pass, target, &pass->overlays_acquired.target);
         draw_overlays(pass, plane->texture, plane->components,
                       plane->component_mapping, target->overlays,
                       target->num_overlays, target->color, target->repr,
@@ -3338,6 +3349,26 @@ static bool validate_structs(pl_renderer rr,
 
 error:
     return false;
+}
+
+static void acquire_overlays(struct pass_state *pass, struct pl_frame *frame,
+                             bool *acquired)
+{
+    pl_renderer rr = pass->rr;
+    if (!frame->acquire_overlays || *acquired)
+        return;
+
+    *acquired = true;
+    if (!frame->acquire_overlays(rr->gpu, frame))
+        goto error;
+
+    require(frame->num_overlays >= 0);
+    for (int i = 0; i < frame->num_overlays; i++)
+        validate_overlay(frame->overlays[i]);
+    return;
+
+error:
+    frame->num_overlays = 0;
 }
 
 // returns index
@@ -3738,11 +3769,12 @@ static bool draw_empty_overlays(pl_renderer rr,
         return false;
 
     clear_target(&pass, NULL, NULL, params);
-    if (!ptarget->num_overlays)
+    struct pl_frame *target = &pass.target;
+    acquire_overlays(&pass, target, &pass.overlays_acquired.target);
+    if (!target->num_overlays)
         goto done;
 
     pass_begin_frame(&pass);
-    struct pl_frame *target = &pass.target;
     pl_tex ref = target->planes[pass.dst_ref].texture;
     for (int p = 0; p < target->num_planes; p++) {
         const struct pl_plane *plane = &target->planes[p];
@@ -4035,6 +4067,7 @@ static struct pl_motion_estimate_frame interp_frame(const struct cached_frame *f
         .sig   = f->signature,
         .repr  = f->repr,
         .color = f->color,
+        .src_scale = f->src_scale,
     };
 
     // Ignore differences in HDR metadata, as for frame mixing
@@ -4332,6 +4365,8 @@ retry:
                 PL_SWAP(shift.mat.m[1][0], shift.mat.m[1][1]);
             }
 
+            acquire_overlays(&inter_pass, &inter_pass.image,
+                             &inter_pass.overlays_acquired.image);
             draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
                           inter_pass.image.overlays,
                           inter_pass.image.num_overlays,
@@ -4339,8 +4374,14 @@ retry:
                           inter_pass.img.repr,
                           &shift);
 
+            float src_w = fabsf(pl_rect_w(inter_pass.ref_rect)),
+                  src_h = fabsf(pl_rect_h(inter_pass.ref_rect));
+            if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90)
+                PL_SWAP(src_w, src_h);
+
             f->params_hash = par_info.hash;
             f->crop = img->crop;
+            f->src_scale = fminf(out_w / src_w, out_h / src_h);
             f->color = inter_pass.img.color;
             f->repr = inter_pass.img.repr;
             f->comps = inter_pass.img.comps;
