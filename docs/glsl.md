@@ -404,6 +404,15 @@ corresponding vector type:
 ${vecType: comp_mask} tmp = color.${swizzle: comp_mask};
 ```
 
+For accessing textures of any sampler type, the special types `texSize` and
+`texFetch` turn a texture into a macro. The first gives the size of the texture
+in texels per unit of its sampling coordinates, the second fetches a texel:
+
+```glsl
+vec2 size  = ${texSize: tex};
+vec4 texel = ${texFetch: tex}(ivec2(gl_FragCoord.xy));
+```
+
 ### Macro directives
 
 Lines beginning with `@` are not included in the GLSL as-is, but instead parsed
@@ -476,6 +485,16 @@ may be used to evaluate expressions inside the template loop:
 
 In this case, the `@if` conditional may only reference local (loop) variables.
 
+Similarly, the loop bound may be written as `@(expr)`, or `@var` for a plain
+variable, to evaluate it inside the template, e.g. to nest loops:
+
+```glsl
+@for (i < 4) {
+    @for (j < @i)
+        sum[@i] += weight[@i] * weight[@j];
+@}
+```
+
 #### @switch / @case
 
 This corresponds fairly straightforwardly to a normal switch/case from C:
@@ -501,3 +520,6 @@ This corresponds fairly straightforwardly to a normal switch/case from C:
 ```
 
 The switch body is always evaluated as an `unsigned int`.
+
+Like `@if @(cond)`, the special syntax `@switch @(expr)` evaluates the
+expression inside the template, so it can reference local (loop) variables.

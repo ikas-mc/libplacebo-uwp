@@ -67,8 +67,8 @@ struct pl_motion_estimate_params {
     int search_radius_coarse;
     int search_radius_fine;
 
-    // If nonzero, vectors whose visibility is below this threshold are blended
-    // with those of more visible content around them. Valid range is [0,1].
+    // If nonzero, vectors whose quality is below this threshold are blended
+    // with those of higher quality around them. Valid range is [0,1].
     float inpaint_threshold;
 
     // If set below 1.0, estimate motion at a reduced scale. Useful as a
@@ -160,8 +160,9 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 //   .z   The quality of the vector, from 1.0 for high quality to 0.0 for low
 //        quality vectors. Occluded vectors also have a lowered quality.
 //
-//   .w   How likely the source content of the vector is to be visible in the
-//        target frame, from 1.0 for visible to 0.0 for occluded content.
+//   .w   How much of the vector was found at its own position, rather than
+//        filled in from the coarser levels around it, from 1.0 for found to
+//        0.0 for filled in vectors.
 //
 // Warning: The scale of the flow field may not match the scale of the input
 // frames, and should be multiplied by the factors from pl_motion_scale().
@@ -174,19 +175,25 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
 
-// Returns the buffer holding the global motion vector, or NULL. The returned
-// buffer is owned by the state object.
+// Returns the buffer holding the global motion model of the frame pair, or
+// NULL. The returned buffer is owned by the state object.
 //
 // The corresponding (PL_DESC_BUF_STORAGE) layout is:
 //
 //     layout(std430) buffer {
-//         vec2  global_mv;         // offset 0
-//         float global_confidence; // offset 8
+//         mat2  global_matrix;     // offset 0
+//         vec2  global_offset;     // offset 16
+//         float global_confidence; // offset 24
 //     };
 //
+// The global motion vector at a position `p` of the frame, in normalized
+// coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`. It
+// points from frame A to frame B; negate it for the backward direction.
+//
+// `global_confidence` is the mean quality of the (non-occluded) vectors.
+//
 // See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
-PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
-                                       enum pl_motion_direction dir);
+PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state);
 
 // Returns the scaling factors to adapt the flow field (as returned by
 // `pl_motion_get_flow` and `pl_motion_get_global{,_buf}`) to an arbitrary
@@ -197,26 +204,29 @@ PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
                             float *scale_x, float *scale_y);
 
 // Helper to read and access the last global motion buffer from the GPU.
-// Returns false if no global motion is available.
+// Returns the global motion at the center of the frame (`global_offset`),
+// or false if no global motion is available.
 //
 // Note: This will block until the result is available, and should therefore
 // be avoided except as a debugging aid.
-PL_API bool pl_motion_get_global(pl_shader_obj state,
-                                 enum pl_motion_direction dir,
-                                 float *out_x, float *out_y,
-                                 float *out_confidence);
+PL_API bool pl_motion_get_global(pl_shader_obj state, float *out_x,
+                                 float *out_y, float *out_confidence);
 
 // Algorithm used for frame interpolation when enabled.
 enum pl_frame_interp_algo {
+    // Every pixel is gathered from both frames, along the motion vectors
+    // estimated locally at its position.
+    PL_FRAME_INTERP_GATHER = 0,
+
     // A naive frame mixing algorithm that simply samples from the source
     // frames, offset by the global motion vector. Should be avoided for
     // anything except static pans.
-    PL_FRAME_INTERP_GLOBAL_MOTION = 0,
+    PL_FRAME_INTERP_GLOBAL_MOTION,
 
     // --- Debugging aids to visualize the flow field and metadata
 
     // Visualize the flow field using the Middlebury color wheel, with the
-    // flow quality as saturation.
+    // magnitude of the motion as saturation.
     PL_FRAME_INTERP_VISUALIZE,
 
     // Visualize the flow quality of the forward and backward fields, in
@@ -236,11 +246,35 @@ struct pl_frame_interp_params {
 
     // Motion estimation parameters to use for this frame pair.
     struct pl_motion_estimate_params motion;
+
+    // Motion interpolation strength, as a threshold of the frame's motion
+    // estimation quality. Higher values result in trusting the motion vectors
+    // more often, while lower values (below 0.0) do the opposite.
+    //
+    // A value of 1.0 enables the motion interpolation for all scenes,
+    // regardless of the motion estimation quality. A value of -1.0 disables
+    // the motion interpolation completely, resulting in a pure frame blend.
+    //
+    // The default of 0.0 is fairly conservative and roughly neutral. Set this
+    // slightly higher (e.g. to 0.25) to gain interpolation PSNR at the cost of
+    // increased artifacts.
+    float strength;
+
+    // --- PL_FRAME_INTERP_GATHER only
+
+    // Augment the local flow fields by iteratively following the local
+    // motion vectors. Helps pick up intermediate locations of fast-moving
+    // small objects, at the cost of increasing execution time.
+    //
+    // A value of 0 disables this. Odd numbers are recommended.
+    int trace_steps;
 };
 
 #define PL_FRAME_INTERP_DEFAULTS                                               \
-    .algo = PL_FRAME_INTERP_GLOBAL_MOTION,                                     \
-    .motion = {PL_MOTION_ESTIMATE_DEFAULTS},
+    .algo       = PL_FRAME_INTERP_GATHER,                                      \
+    .motion     = {PL_MOTION_ESTIMATE_DEFAULTS},                               \
+    .strength   = 0.0f,                                                        \
+    .trace_steps = 3,
 
 #define pl_frame_interp_params(...)                                            \
     (&(struct pl_frame_interp_params) {PL_FRAME_INTERP_DEFAULTS __VA_ARGS__})
