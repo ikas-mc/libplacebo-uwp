@@ -377,11 +377,18 @@ static HRESULT create_swapchain_1_2(const struct dxgi_swapchain_params *params,
     if (flip) {
         desc.BufferCount = params->buffer_count;
 
-        if (IsWindows10OrGreater()) {
+#if PL_HAVE_UWP
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+#else
+        if (IsWindows10OrGreater())
+        {
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        } else {
+        }
+        else
+        {
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         }
+#endif
 
         desc.BufferCount = PL_MIN(desc.BufferCount, DXGI_MAX_SWAP_CHAIN_BUFFERS);
     } else {
@@ -455,6 +462,7 @@ bool pl_dxgi_sw_create(pl_swapchain sw,
     UINT width = PL_DEF(params->width, 1);
     UINT height = PL_DEF(params->height, 1);
 
+#if !PL_HAVE_UWP
     // If both width and height are unset, the default size is the window size
     if (params->window && params->width == 0 && params->height == 0) {
         RECT rc;
@@ -463,6 +471,7 @@ bool pl_dxgi_sw_create(pl_swapchain sw,
             height = PL_DEF(rc.bottom - rc.top, 1);
         }
     }
+#endif
 
     // Return here to retry creating the swapchain
     do {
