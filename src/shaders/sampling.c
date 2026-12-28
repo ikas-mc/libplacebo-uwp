@@ -327,7 +327,7 @@ bool pl_shader_sample_bicubic(pl_shader sh, const struct pl_sample_src *src)
                  "will most likely result in nasty aliasing!");
     }
 
-    ident_t fn = sh_bicubic(sh, tex, pt, 1.0f);
+    ident_t fn = sh_bicubic(sh, tex, pt, 1.0f, 0.0f);
     sh_describe(sh, "bicubic");
 #pragma GLSL vec4 color = ${float:scale} * $fn($pos);
 
@@ -352,8 +352,8 @@ bool pl_shader_sample_hermite(pl_shader sh, const struct pl_sample_src *src)
     {                                                    \
     vec2 pos  = $pos;                                    \
     vec2 size = vec2(${texSize: tex});                   \
-    vec2 frac = fract(pos * size + vec2(0.5));           \
-    pos += $pt * (smoothstep(0.0, 1.0, frac) - frac);    \
+    vec2 fpos = fract(pos * size + vec2(0.5));           \
+    pos += $pt * (smoothstep(0.0, 1.0, fpos) - fpos);    \
     color = ${float:scale} * textureLod($tex, pos, 0.0); \
     }
 
@@ -1153,7 +1153,7 @@ void pl_shader_distort(pl_shader sh, pl_tex src_tex, int out_w, int out_h,
 
     ident_t bicubic = NULL_IDENT;
     if (params->bicubic)
-        bicubic = sh_bicubic(sh, tex, pt, 1.0f);
+        bicubic = sh_bicubic(sh, tex, pt, 1.0f, 0.0f);
 
     sh_describe(sh, "distortion");
 #pragma GLSL /* pl_shader_sample_distort */                 \
